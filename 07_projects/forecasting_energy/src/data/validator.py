@@ -9,6 +9,7 @@ visualization libraries.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from numbers import Integral
 from typing import TypeAlias
 
 import pandas as pd
@@ -24,6 +25,7 @@ __all__ = [
     "validate_aligned_index",
     "validate_numeric_columns",
     "impute_missing_values",
+    "impute_missing_values_causally",
     "clean_time_series_dataframe",
 ]
 
@@ -88,6 +90,9 @@ def validate_datetime_index(
 
     if not isinstance(df.index, pd.DatetimeIndex):
         raise TypeError(f"{dataframe_name} must be indexed by a pandas DatetimeIndex.")
+
+    if df.index.hasnans:
+        raise ValueError(f"{dataframe_name} DatetimeIndex contains NaT values.")
 
     if require_monotonic and not df.index.is_monotonic_increasing:
         raise ValueError(
@@ -193,7 +198,8 @@ def validate_numeric_columns(
         The original dataframe, enabling fluent validation chains.
 
     Raises:
-        ValueError: If a requested column is missing or has a non-numeric dtype.
+        ValueError: If a requested column is missing, non-numeric, or contains
+            positive or negative infinity. NaN remains allowed for imputers.
     """
     validate_no_empty_dataframe(df, dataframe_name=dataframe_name)
 
@@ -210,6 +216,17 @@ def validate_numeric_columns(
         raise ValueError(
             f"{dataframe_name} contains non-numeric column(s): "
             f"{_format_column_list(non_numeric)}."
+        )
+
+    infinite = [
+        column
+        for column in columns_to_check
+        if df[column].isin([float("inf"), float("-inf")]).any()
+    ]
+    if infinite:
+        raise ValueError(
+            f"{dataframe_name} contains infinite value(s) in column(s): "
+            f"{_format_column_list(infinite)}."
         )
 
     return df
@@ -282,6 +299,61 @@ def impute_missing_values(
             f"{_format_column_list(columns_with_missing)}."
         )
 
+    return cleaned
+
+
+def impute_missing_values_causally(
+    df: pd.DataFrame,
+    columns: Sequence[ColumnName],
+    *,
+    max_gap: int,
+    dataframe_name: str = "dataframe",
+) -> pd.DataFrame:
+    """Forward-fill selected numeric columns without using future values.
+
+    Rows before the first timestamp at which every selected column is
+    available are removed. Missing runs after that point are forward-filled
+    up to ``max_gap`` consecutive rows; any remaining gap raises ``ValueError``.
+    The input is never mutated and its index is preserved apart from removal
+    of the unusable leading prefix.
+    """
+    if isinstance(max_gap, bool) or not isinstance(max_gap, Integral):
+        raise TypeError("max_gap must be a non-negative integer.")
+    max_gap = int(max_gap)
+    if max_gap < 0:
+        raise ValueError("max_gap must be a non-negative integer.")
+
+    validate_datetime_index(
+        df,
+        dataframe_name=dataframe_name,
+        require_monotonic=True,
+        require_unique=True,
+    )
+    if len(df.index) > 2:
+        interval_ns = df.index.asi8[1] - df.index.asi8[0]
+        if (df.index.asi8[1:] - df.index.asi8[:-1] != interval_ns).any():
+            raise ValueError(f"{dataframe_name} must have a regular time interval.")
+    selected = list(columns)
+    if not selected:
+        raise ValueError("At least one column must be selected for causal imputation.")
+    validate_numeric_columns(df, selected, dataframe_name=dataframe_name)
+
+    cleaned = df.copy()
+    first_complete = cleaned[selected].notna().all(axis=1)
+    if not first_complete.any():
+        raise ValueError(
+            f"{dataframe_name} has no timestamp with all selected columns available."
+        )
+    cleaned = cleaned.loc[first_complete.idxmax():].copy()
+
+    if max_gap:
+        cleaned.loc[:, selected] = cleaned.loc[:, selected].ffill(limit=max_gap)
+    unresolved = [column for column in selected if cleaned[column].isna().any()]
+    if unresolved:
+        raise ValueError(
+            f"{dataframe_name} contains a missing run longer than max_gap={max_gap} "
+            f"in column(s): {_format_column_list(unresolved)}."
+        )
     return cleaned
 
 

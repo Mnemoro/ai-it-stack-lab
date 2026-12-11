@@ -96,7 +96,7 @@ def test_historical_preparation_rejects_series_with_misaligned_indexes():
     shifted = consumption.copy()
     shifted.index = shifted.index + pd.Timedelta(hours=1)
     with pytest.raises(ValueError, match="align|index|timestamp"):
-        build_historical_dataframe(weather, shifted, production)
+        build_historical_dataframe(weather, shifted, production, max_feature_gap=0)
 
 
 def test_sequence_builder_rejects_future_feature_target_timestamp_mismatch():

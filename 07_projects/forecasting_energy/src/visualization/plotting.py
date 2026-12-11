@@ -195,6 +195,12 @@ def plot_prediction_window(y_true: np.ndarray, y_pred: np.ndarray, *, target_nam
             raise TypeError("timestamps must be a pandas.DatetimeIndex")
         if len(timestamps) != actual.shape[1]:
             raise ValueError("timestamps length must match the prediction horizon")
+        if timestamps.hasnans:
+            raise ValueError("timestamps must not contain NaT")
+        if not timestamps.is_monotonic_increasing:
+            raise ValueError("timestamps must be ordered increasingly")
+        if not timestamps.is_unique:
+            raise ValueError("timestamps must not contain duplicates")
         x_values = timestamps
     true_color, pred_color = _pair_colors(colors)
     fig, ax = plt.subplots(figsize=figsize)

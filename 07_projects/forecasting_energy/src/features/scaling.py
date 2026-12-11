@@ -7,6 +7,8 @@ then reused to transform validation, test, historical, or future datasets.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
@@ -22,7 +24,11 @@ __all__ = [
 
 def _to_2d_array(data: pd.DataFrame | pd.Series | np.ndarray) -> np.ndarray:
     """Return input values as a two-dimensional NumPy array."""
-    values = data.to_numpy() if isinstance(data, (pd.DataFrame, pd.Series)) else np.asarray(data)
+    values = (
+        data.to_numpy(dtype=float, na_value=np.nan)
+        if isinstance(data, (pd.DataFrame, pd.Series))
+        else np.asarray(data, dtype=float)
+    )
     if values.ndim == 1:
         return values.reshape(-1, 1)
     if values.ndim != 2:
@@ -30,10 +36,67 @@ def _to_2d_array(data: pd.DataFrame | pd.Series | np.ndarray) -> np.ndarray:
     return values
 
 
-def _validate_no_missing(values: np.ndarray, data_name: str) -> None:
-    """Raise an error when values contain missing numeric entries."""
-    if np.isnan(values).any():
-        raise ValueError(f"{data_name} contiene NaN: impossibile applicare lo scaling.")
+def _validate_finite(values: np.ndarray, data_name: str) -> None:
+    """Reject missing and infinite numeric values before scaling."""
+    if not np.isfinite(values).all():
+        raise ValueError(f"{data_name} contains missing or non-finite values.")
+
+
+def _validate_target_columns(
+    features: pd.DataFrame,
+    target_columns: Sequence[str],
+    *,
+    data_name: str,
+    require_observations: bool,
+) -> list[str]:
+    """Validate which feature columns are allowed to preserve missing targets."""
+    if isinstance(target_columns, (str, bytes)):
+        raise TypeError("target_columns must be a sequence of column names.")
+    columns = list(target_columns)
+    if any(not isinstance(column, str) for column in columns):
+        raise TypeError("target_columns must contain only string column names.")
+    if len(set(columns)) != len(columns):
+        raise ValueError("target_columns must not contain duplicates.")
+    missing_columns = [column for column in columns if column not in features.columns]
+    if missing_columns:
+        raise ValueError(
+            f"{data_name} is missing target feature column(s): {', '.join(missing_columns)}."
+        )
+    if require_observations:
+        without_values = [column for column in columns if not features[column].notna().any()]
+        if without_values:
+            raise ValueError(
+                f"{data_name} has no available training values for target feature "
+                f"column(s): {', '.join(without_values)}."
+            )
+    return columns
+
+
+def _validate_feature_values(
+    features: pd.DataFrame,
+    data_name: str,
+    *,
+    target_columns: Sequence[str],
+    require_target_observations: bool,
+) -> None:
+    """Allow NaN only in declared target features and reject all infinities."""
+    columns = _validate_target_columns(
+        features,
+        target_columns,
+        data_name=data_name,
+        require_observations=require_target_observations,
+    )
+    values = _to_2d_array(features)
+    if np.isinf(values).any():
+        raise ValueError(f"{data_name} contains non-finite (infinite) values.")
+
+    missing_columns = [column for column in features.columns if features[column].isna().any()]
+    unauthorized_missing = [column for column in missing_columns if column not in columns]
+    if unauthorized_missing:
+        raise ValueError(
+            f"{data_name} contains missing or non-finite values in non-target feature column(s): "
+            f"{', '.join(str(column) for column in unauthorized_missing)}."
+        )
 
 
 def _as_scaled_series(values: np.ndarray, template: pd.Series) -> pd.Series:
@@ -46,7 +109,11 @@ def _as_scaled_dataframe(values: np.ndarray, template: pd.DataFrame) -> pd.DataF
     return pd.DataFrame(values, index=template.index, columns=template.columns)
 
 
-def fit_feature_scaler(train_features: pd.DataFrame) -> StandardScaler:
+def fit_feature_scaler(
+    train_features: pd.DataFrame,
+    *,
+    target_columns: Sequence[str] = (),
+) -> StandardScaler:
     """Fit the feature scaler on training features only.
 
     The original notebook used ``StandardScaler`` for encoder features and
@@ -57,21 +124,30 @@ def fit_feature_scaler(train_features: pd.DataFrame) -> StandardScaler:
     Args:
         train_features: Training-fold feature dataframe. Columns must match the
             dataframes later passed to :func:`transform_features`.
+        target_columns: Feature columns that contain historical targets. Missing
+            values in these columns are excluded by ``StandardScaler`` when it
+            fits its statistics and remain missing in transformed values.
 
     Returns:
         A fitted ``StandardScaler`` instance.
 
     Raises:
         TypeError: If ``train_features`` is not a dataframe.
-        ValueError: If the dataframe is empty or contains missing values.
+        ValueError: If the dataframe is empty, contains non-target missing or
+            infinite values, or a target feature has no available observations.
     """
     if not isinstance(train_features, pd.DataFrame):
         raise TypeError("train_features deve essere un pandas DataFrame.")
     if train_features.empty:
         raise ValueError("train_features non può essere vuoto.")
 
+    _validate_feature_values(
+        train_features,
+        "train_features",
+        target_columns=target_columns,
+        require_target_observations=True,
+    )
     values = _to_2d_array(train_features)
-    _validate_no_missing(values, "train_features")
     scaler = StandardScaler()
     scaler.fit(values)
     return scaler
@@ -92,8 +168,8 @@ def fit_target_scaler(train_target: pd.Series | pd.DataFrame) -> StandardScaler:
 
     Raises:
         TypeError: If the input is not a pandas series or dataframe.
-        ValueError: If the target is empty, has more than one column, or
-            contains missing values.
+        ValueError: If the target is empty, has more than one column, contains
+            infinite values, or has no available observations.
     """
     if not isinstance(train_target, (pd.Series, pd.DataFrame)):
         raise TypeError("train_target deve essere una Series o un DataFrame pandas.")
@@ -103,13 +179,21 @@ def fit_target_scaler(train_target: pd.Series | pd.DataFrame) -> StandardScaler:
         raise ValueError("train_target DataFrame deve contenere una sola colonna.")
 
     values = _to_2d_array(train_target)
-    _validate_no_missing(values, "train_target")
+    if np.isinf(values).any():
+        raise ValueError("train_target contains non-finite (infinite) values.")
+    if not np.isfinite(values).any():
+        raise ValueError("train_target has no available observations for fitting.")
     scaler = StandardScaler()
     scaler.fit(values)
     return scaler
 
 
-def transform_features(features: pd.DataFrame, scaler: StandardScaler) -> pd.DataFrame:
+def transform_features(
+    features: pd.DataFrame,
+    scaler: StandardScaler,
+    *,
+    target_columns: Sequence[str] = (),
+) -> pd.DataFrame:
     """Transform feature data with a previously fitted feature scaler.
 
     Args:
@@ -117,6 +201,8 @@ def transform_features(features: pd.DataFrame, scaler: StandardScaler) -> pd.Dat
             order and meaning used when fitting ``scaler``.
         scaler: Fitted ``StandardScaler`` returned by
             :func:`fit_feature_scaler`.
+        target_columns: Feature columns that contain historical targets and may
+            preserve missing values. Missing values in all other columns fail.
 
     Returns:
         A scaled dataframe with the same index and columns as ``features``.
@@ -124,8 +210,13 @@ def transform_features(features: pd.DataFrame, scaler: StandardScaler) -> pd.Dat
     if not isinstance(features, pd.DataFrame):
         raise TypeError("features deve essere un pandas DataFrame.")
 
+    _validate_feature_values(
+        features,
+        "features",
+        target_columns=target_columns,
+        require_target_observations=False,
+    )
     values = _to_2d_array(features)
-    _validate_no_missing(values, "features")
     return _as_scaled_dataframe(scaler.transform(values), features)
 
 
@@ -150,7 +241,8 @@ def transform_target(
         raise ValueError("target DataFrame deve contenere una sola colonna.")
 
     values = _to_2d_array(target)
-    _validate_no_missing(values, "target")
+    if np.isinf(values).any():
+        raise ValueError("target contains non-finite (infinite) values.")
     scaled = scaler.transform(values)
     if isinstance(target, pd.Series):
         return _as_scaled_series(scaled, target)
@@ -186,6 +278,7 @@ def inverse_transform_target(
     original_shape = array.shape
     if expected_ndim is not None and array.ndim != expected_ndim:
         raise ValueError(f"Array con ndim={array.ndim}, atteso ndim={expected_ndim}.")
+    _validate_finite(array.reshape(-1, 1), "values")
 
     restored = scaler.inverse_transform(array.reshape(-1, 1)).reshape(original_shape)
     if isinstance(values, pd.Series):

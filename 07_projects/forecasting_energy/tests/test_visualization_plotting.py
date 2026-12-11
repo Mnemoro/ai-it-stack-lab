@@ -159,6 +159,29 @@ def test_prediction_window_rejects_empty_arrays():
         plotting.plot_prediction_window(valid_windows, empty_windows, target_name="load")
 
 
+@pytest.mark.parametrize(
+    "timestamps,error_message",
+    [
+        ("nat", "timestamps must not contain NaT"),
+        ("duplicate", "timestamps must not contain duplicates"),
+        ("unordered", "timestamps must be ordered increasingly"),
+    ],
+)
+def test_prediction_window_rejects_invalid_timestamp_indexes(timestamps, error_message):
+    plotting = _load_plotting()
+    np, pd = pytest.importorskip("numpy"), pytest.importorskip("pandas")
+    actual = np.array([[1.0, 2.0]])
+    if timestamps == "nat":
+        index = pd.DatetimeIndex([pd.Timestamp("2026-01-01"), pd.NaT])
+    elif timestamps == "duplicate":
+        index = pd.DatetimeIndex(["2026-01-01", "2026-01-01"])
+    else:
+        index = pd.DatetimeIndex(["2026-01-02", "2026-01-01"])
+
+    with pytest.raises(ValueError, match=error_message):
+        plotting.plot_prediction_window(actual, actual, target_name="load", timestamps=index)
+
+
 def test_error_distribution_histogram_kde_zero_and_validation():
     plotting = _load_plotting()
     np = pytest.importorskip("numpy")
